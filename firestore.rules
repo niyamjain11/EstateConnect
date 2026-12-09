@@ -1,0 +1,155 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprint for Customer Entity (Synced with firebase-blueprint.json) ---
+    function isValidCustomer(data) {
+      return data.keys().hasAll([
+          'customerId',
+          'fullName',
+          'phoneNumber',
+          'dob',
+          'email',
+          'address',
+          'ownerId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId',
+          'fullName',
+          'phoneNumber',
+          'dob',
+          'email',
+          'address',
+          'ownerId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.customerId is string
+        && data.customerId.size() >= 4
+        && data.customerId.size() <= 32
+        && data.customerId.matches('^[A-Z0-9_\\-]+$')
+        && data.fullName is string
+        && data.fullName.size() >= 2
+        && data.fullName.size() <= 100
+        && data.phoneNumber is string
+        && data.phoneNumber.size() >= 7
+        && data.phoneNumber.size() <= 20
+        && data.phoneNumber.matches('^[+]?[0-9\\s\\-()]{7,20}$')
+        && data.dob is string
+        && data.dob.size() == 10
+        && data.dob.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.email is string
+        && data.email.size() >= 5
+        && data.email.size() <= 120
+        && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')
+        && data.address is string
+        && data.address.size() >= 5
+        && data.address.size() <= 300
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /customers/{docId} ---
+    match /customers/{docId} {
+      // Single-document read: PII strictly isolated to owner, path hardened
+      allow get: if isSignedIn()
+        && isValidId(docId)
+        && existing().ownerId == request.auth.uid;
+
+      // List queries: Enforced rule-side against resource.data.ownerId (no client trust)
+      allow list: if isSignedIn()
+        && existing().ownerId == request.auth.uid;
+
+      // Create: Auth -> Path + Schema Blueprint + UID ownership -> Strict server timestamps
+      allow create: if isSignedIn()
+        && isValidId(docId)
+        && isValidCustomer(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Update: Auth -> Path + Schema Blueprint + Owner -> Action-Based allowlist + Immutability
+      allow update: if isSignedIn()
+        && isValidId(docId)
+        && isValidCustomer(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().customerId == existing().customerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit customer profile details
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName',
+            'phoneNumber',
+            'dob',
+            'email',
+            'address',
+            'updatedAt'
+          ])
+        );
+
+      // Delete: Auth -> Path hardened -> Owner only
+      allow delete: if isSignedIn()
+        && isValidId(docId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Validation Blueprint for SeedMetadata Sentinel ---
+    function isValidSeedMetadata(data, userId) {
+      return data.keys().hasAll(['ownerId', 'sampleCount', 'seededAt'])
+        && data.keys().hasOnly(['ownerId', 'sampleCount', 'seededAt'])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.sampleCount is int
+        && data.sampleCount >= 1
+        && data.sampleCount <= 10
+        && data.seededAt is timestamp;
+    }
+
+    // --- Collection: /seedMetadata/{userId} (One-Time Demo Seed Sentinel) ---
+    match /seedMetadata/{userId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid;
+
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidSeedMetadata(incoming(), userId)
+        && incoming().seededAt == request.time;
+
+      allow update, delete: if false;
+    }
+  }
+}
